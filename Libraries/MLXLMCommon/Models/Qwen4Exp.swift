@@ -1329,9 +1329,11 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
             sharedGate = sharedExpertGate(x)
         }
 
-        // Prefill sorts the routes; unsorted routes, as in decoding, are their own order.
+        // Prefill sorts the routes; unsorted routes, as in decoding, are their own order. A
+        // subclass computes its experts its own way, so it is called.
         let sorted =
-            switchMLP.sortsRoutes(indices.size) ? switchMLP.sortedExpertOutputs(x, indices) : nil
+            type(of: switchMLP) == SwitchGLU.self && switchMLP.sortsRoutes(indices.size)
+            ? switchMLP.sortedExpertOutputs(x, indices) : nil
         let routed = sorted?.output ?? switchMLP(x, indices)
         let order = sorted?.inverseOrder ?? qwen4ExpRouteIndices(indices.size)
 
