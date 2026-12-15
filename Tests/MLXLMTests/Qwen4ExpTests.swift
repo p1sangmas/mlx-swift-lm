@@ -329,6 +329,41 @@ final class Qwen4ExpTests: XCTestCase {
         return checkpoint
     }
 
+    /// A checkpoint may store one row shard per head, unequal in size: each is its head's
+    /// table, unchanged, so a file-backed load maps it in place instead of copying it.
+    func testOneShardPerHeadIsItsTable() throws {
+        let model = try referenceModel()
+        quantize(model: model, groupSize: 32, bits: 4) { _, module in
+            guard module is Quantizable,
+                let weight = module.parameters().flattened().first(where: { $0.0 == "weight" })
+            else { return false }
+            return weight.1.dim(-1) % 32 == 0
+        }
+        let weights = flattened(model)
+        var checkpoint = try checkpointLayout(
+            weights, lowrank: model.configuration.hcLowrank, prefix: "language_model.model.",
+            raw: true, shard: "shards.")
+        for layer in [0, 1] {
+            let tables = "layers.\(layer).ple.ple_embedding.ngram_embedding."
+            XCTAssertNotEqual(
+                weights["model.\(tables)0.weight"]?.dim(0),
+                weights["model.\(tables)1.weight"]?.dim(0))
+            for head in 0 ..< 4 {
+                for name in ["weight", "scales", "biases"] {
+                    checkpoint["language_model.model.\(tables)shards.\(head).\(name)"] =
+                        weights["model.\(tables)\(head).\(name)"]
+                }
+            }
+        }
+        let sanitized = try model.sanitize(weights: checkpoint)
+        assertSame(sanitized, weights, "one shard per head")
+        for (key, shard) in checkpoint where key.contains(".ngram_embedding.shards.") {
+            let table = key.replacingOccurrences(of: "language_model.", with: "")
+                .replacingOccurrences(of: "shards.", with: "")
+            XCTAssertTrue(sanitized[table] === shard, table)
+        }
+    }
+
     /// The loader picks each layer's precision by its model path, so the per-layer
     /// settings must follow the merged block inject and the split n-gram shards.
     func testPerLayerQuantizationFollowsMergedAndSplitLayers() throws {

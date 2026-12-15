@@ -2422,24 +2422,33 @@ extension Qwen4ExpModelInner {
     }
 
     /// Split a table stored as equal row shards into tables of `sizes` rows.
+    /// The tables of `sizes` rows, in order, from row shards of any sizes. A table that is a
+    /// whole shard is that shard, unchanged, so a file-backed load can map it in place.
     private static func splitRows(_ shards: [MLXArray], sizes: [Int]) throws -> [MLXArray] {
-        let rows = shards[0].dim(0)
-        guard sizes.reduce(0, +) <= rows * shards.count else {
+        let rows = shards.map { $0.dim(0) }
+        guard sizes.reduce(0, +) <= rows.reduce(0, +) else {
             throw ModelFactoryError.invalidConfiguration(
-                "qwen4_exp: n-gram shards hold \(rows * shards.count) rows, need \(sizes.reduce(0, +))"
+                "qwen4_exp: n-gram shards hold \(rows.reduce(0, +)) rows, need \(sizes.reduce(0, +))"
             )
         }
         var tables: [MLXArray] = []
-        var start = 0
+        var shard = 0
+        var start = 0  // the first row of `shard` no table has taken
         for size in sizes {
-            let end = start + size
-            let first = start / rows
-            let last = (end - 1) / rows
-            let pieces = (first ... last).map { i in
-                shards[i][Swift.max(start - i * rows, 0) ..< Swift.min(end - i * rows, rows)]
+            var pieces: [MLXArray] = []
+            var needed = size
+            while needed > 0 {
+                if start == rows[shard] {
+                    shard += 1
+                    start = 0
+                    continue
+                }
+                let n = Swift.min(needed, rows[shard] - start)
+                pieces.append(n == rows[shard] ? shards[shard] : shards[shard][start ..< start + n])
+                start += n
+                needed -= n
             }
-            tables.append(concatenated(pieces))
-            start = end
+            tables.append(pieces.count == 1 ? pieces[0] : concatenated(pieces))
         }
         return tables
     }
