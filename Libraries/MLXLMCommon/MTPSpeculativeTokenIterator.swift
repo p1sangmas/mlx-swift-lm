@@ -565,8 +565,29 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         try kvCachePlan.applyAndValidate(to: mainCacheStorage)
     }
 
-    /// Single round: draft `blockSize - 1` tokens, verify with main, accept
-    /// the longest matching prefix, emit the bonus correction.
+    /// Whether the main model can take back a round of `drafts` drafts in place. The full
+    /// verify write must remain rewindable, including the committed bonus.
+    private func canRewindNatively(drafts: Int) -> Bool {
+        let depth =
+            (mainModel as? any SpeculativeCacheRewindModel)?.maximumNativeTargetCacheRewind ?? 0
+        return depth >= drafts
+            && mainCache.contains { $0 is MambaCache }
+            && mainCache.allSatisfy { $0 is MambaCache || $0.isTrimmable(after: drafts + 1) }
+    }
+
+    /// The most drafts of one round that the main cache can take back.
+    private var maximumRewindableDrafts: Int {
+        guard mainCache.contains(where: { $0 is MambaCache }) else {
+            return Self.maximumBlockSize(for: mainCache) - 1
+        }
+        let depth =
+            (mainModel as? any SpeculativeCacheRewindModel)?.maximumNativeTargetCacheRewind ?? 0
+        return stride(from: depth, to: 0, by: -1).first { canRewindNatively(drafts: $0) } ?? 0
+    }
+
+    /// Single round: draft as many tokens as the drafter chooses, `blockSize - 1`
+    /// by default, verify with main, accept the longest matching prefix, emit
+    /// the bonus correction.
     mutating func speculateRound() {
         guard !passthrough else { return }
         // A prior all-accepted round may keep one recurrent checkpoint until
@@ -579,13 +600,16 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         // A speculative round can emit up to `numDraft + 1` tokens: the
         // accepted draft prefix plus the verifier's correction/bonus token.
         // Keep the whole pending buffer within the remaining output budget.
+        let remaining = maxTokens.map { $0 - tokenCount } ?? .max
+        guard remaining > 0 else { return }
+        let maximumDrafts = Swift.min(remaining - 1, Swift.max(drafts, maximumRewindableDrafts))
         let numDraft: Int
-        if let maxTokens {
-            let remaining = maxTokens - tokenCount
-            guard remaining > 0 else { return }
-            numDraft = Swift.min(remaining - 1, drafts)
+        if maximumDrafts > 0 {
+            let chosen = drafter.draftCount(
+                target: mainModel, usual: Swift.min(drafts, maximumDrafts), maximum: maximumDrafts)
+            numDraft = Swift.min(Swift.max(chosen, 0), maximumDrafts)
         } else {
-            numDraft = drafts
+            numDraft = 0
         }
         guard numDraft > 0 else {
             if let step = passthroughStep(maintainingDrafterState: true) {
@@ -615,14 +639,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         // Attention-only targets verify through a staged round. Hybrid targets
         // with bounded recurrent rollback rewind in place; the typed capability
         // and cache topology keep that exception fail-closed.
-        let nativeRewindDepth =
-            (mainModel as? any SpeculativeCacheRewindModel)?
-            .maximumNativeTargetCacheRewind ?? 0
-        // The full verify write must remain rewindable, including the committed bonus.
-        let nativeHybridRewind =
-            nativeRewindDepth >= numDraft
-            && mainCache.contains { $0 is MambaCache }
-            && mainCache.allSatisfy { $0 is MambaCache || $0.isTrimmable(after: numDraft + 1) }
+        let nativeHybridRewind = canRewindNatively(drafts: numDraft)
         let round =
             nativeHybridRewind
             ? nil : mainCacheStorage.beginRound(maximumPositions: numDraft + 1)
@@ -831,7 +848,7 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                     mainCache, numTokens: rejected)
                 precondition(
                     rewound == rejected,
-                    "Target advertised native speculative rewind depth \(nativeRewindDepth), but rewound \(rewound) of \(rejected) positions"
+                    "Target advertised native speculative rewind of \(numDraft) positions, but rewound \(rewound) of \(rejected)"
                 )
                 // Rewind attention and recurrent state together. Checkpointed
                 // recurrent caches restore an atomic step; bounded trimmable
@@ -860,8 +877,11 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
         // at which point the target's emit-hook cannot provide full_attention
         // shared K/V and the next round transitions to passthrough.
         kvCachePlan.apply(to: mainCacheStorage)
-        blockSizer?.record(
-            drafted: numDraft, accepted: accepted, duration: roundStart.duration(to: .now))
+        // The sizer has no place for a round wider than its largest block.
+        if numDraft < blockSize {
+            blockSizer?.record(
+                drafted: numDraft, accepted: accepted, duration: roundStart.duration(to: .now))
+        }
 
         y = .init(tokens: emittedFinalToken)
     }

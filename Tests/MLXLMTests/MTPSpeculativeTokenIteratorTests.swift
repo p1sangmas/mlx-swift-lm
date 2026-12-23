@@ -2090,3 +2090,122 @@ func testDiscardingAGeneratedTokenDoesNotMoveTheTimeline() throws {
     #expect(timeline >= prompt.count + emitted - 1)
     #expect(iter.mainCacheStorage.nativeAttentionOffsetsAreAligned)
 }
+
+// MARK: - A drafter that chooses how many tokens it offers
+
+/// Answers ``MTPDrafterModel/draftCount(target:usual:maximum:)`` with `choose` and drafts what
+/// `draft` gives for the reply's positions, counted from the first token after the prompt.
+final class ChoosingDrafter: Module, MTPDrafterModel {
+    let promptLength: Int
+    let choose: (_ usual: Int, _ maximum: Int) -> Int
+    let draft: (Int) -> Int32
+    private(set) var asked: [(usual: Int, maximum: Int)] = []
+    private(set) var offered: [Int] = []
+    var requiresSharedTargetKV: Bool { false }
+
+    init(
+        promptLength: Int, choose: @escaping (_ usual: Int, _ maximum: Int) -> Int,
+        draft: @escaping (Int) -> Int32
+    ) {
+        self.promptLength = promptLength
+        self.choose = choose
+        self.draft = draft
+        super.init()
+    }
+
+    func validateCompatibility(with _: any LanguageModel) throws {}
+
+    func draftCount(target _: any LanguageModel, usual: Int, maximum: Int) -> Int {
+        asked.append((usual, maximum))
+        return choose(usual, maximum)
+    }
+
+    func draftBlock(
+        target _: any LanguageModel, lastToken _: MLXArray, lastHidden _: MLXArray,
+        sharedKV _: [String: (MLXArray, MLXArray)], positionDeltas _: MLXArray?,
+        queryOffset: Int, blockSize: Int, sampler _: any LogitSampler
+    ) -> MLXArray {
+        offered.append(blockSize - 1)
+        let next = queryOffset - promptLength + 1
+        return MLXArray((next ..< (next + blockSize - 1)).map(draft)).reshaped(1, -1)
+    }
+}
+
+@Suite("MTP draft count")
+struct MTPDraftCountTests {
+    static let window = 8
+    static let prompt: [Int32] = [1, 2, 3]
+
+    /// The rounds of a 40-token reply whose drafts are right about half of the time.
+    func run(
+        blockSize: Int = 4, blockSizing: MTPBlockSizing = .fixed,
+        choose: @escaping (_ usual: Int, _ maximum: Int) -> Int
+    ) throws -> ChoosingDrafter {
+        let script = mixedAcceptanceScript(drafted: 7)
+        func model() -> PositionScriptedMainModel {
+            PositionScriptedMainModel(script: script, slidingWindow: Self.window)
+        }
+        let target = model()
+        let drafter = ChoosingDrafter(promptLength: Self.prompt.count, choose: choose) { _ in 7 }
+        var iterator = try MTPSpeculativeTokenIterator(
+            input: LMInput(tokens: MLXArray(Self.prompt)), mainModel: target, drafter: drafter,
+            mainCache: target.newCache(parameters: nil),
+            parameters: GenerateParameters(maxTokens: 40, temperature: 0), blockSize: blockSize,
+            blockSizing: blockSizing)
+        var tokens = [Int]()
+        while let token = iterator.next() { tokens.append(token) }
+
+        #expect(tokens == (try runGreedy(model: model(), prompt: Self.prompt, maxTokens: 40)))
+        #expect(iterator.passthroughReason == nil)
+        #expect(iterator.proposedCount == drafter.offered.reduce(0, +))
+        #expect(target.verifyChunkLengths.dropFirst() == drafter.offered.map { $0 + 1 }[...])
+        return drafter
+    }
+
+    @Test("a drafter that does not choose offers the block, or what the reply has left")
+    func theDefaultIsTheUsualCount() throws {
+        let model = PositionScriptedMainModel(
+            script: mixedAcceptanceScript(drafted: 7), slidingWindow: Self.window)
+        let (tokens, _) = try runMTP(
+            model: model, drafter: MockDrafter(draftedTokenValue: 7), prompt: Self.prompt,
+            maxTokens: 40)
+        let usual = try run { usual, _ in usual }
+        #expect(tokens.count == 40)
+        #expect(model.verifyChunkLengths.dropFirst() == usual.offered.map { $0 + 1 }[...])
+        #expect(usual.asked.allSatisfy { $0.usual == min(3, $0.maximum) })
+        #expect(usual.offered == usual.asked.map(\.usual) && usual.offered.contains(3))
+        #expect(
+            MockDrafter().draftCount(target: model, usual: 3, maximum: 8) == 3
+                && MockDrafter().draftCount(target: model, usual: 3, maximum: 1) == 3)
+    }
+
+    @Test("an answer is limited to the window and to what the reply has left")
+    func anAnswerIsClamped() throws {
+        let drafter = try run { _, _ in .max }
+        #expect(drafter.offered == drafter.asked.map(\.maximum))
+        #expect(drafter.asked.map(\.maximum).max() == Self.window)
+        #expect(drafter.offered.last! < Self.window, "the last round has less left than a window")
+    }
+
+    @Test("a drafter can offer less than the block, and nothing")
+    func aSmallerAnswer() throws {
+        let one = try run { _, _ in 1 }
+        #expect(one.offered.allSatisfy { $0 == 1 })
+        for answer in [0, -3] {
+            let none = try run { _, _ in answer }
+            #expect(none.offered.isEmpty)
+            #expect(none.asked.count == 38, "each plain step asks, but for the last token")
+        }
+    }
+
+    @Test("adaptive sizing keeps to its own blocks when a drafter offers more")
+    func adaptiveSizing() throws {
+        var round = 0
+        let drafter = try run(blockSize: 2, blockSizing: .adaptive) { usual, maximum in
+            round += 1
+            return round % 2 == 0 ? maximum : usual
+        }
+        #expect(drafter.offered.contains { $0 > 1 })
+        #expect(drafter.asked.allSatisfy { $0.usual <= 1 })
+    }
+}

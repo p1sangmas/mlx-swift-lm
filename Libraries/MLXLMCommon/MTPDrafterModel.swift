@@ -79,6 +79,17 @@ public protocol MTPDrafterModel: BaseLanguageModel {
     /// taps recorded in their checkpoint configuration.
     var targetLayerIds: [Int]? { get }
 
+    /// How many tokens the drafter offers in the next round. The default is `usual`.
+    ///
+    /// The iterator asks before each round and drafts at most `maximum`. With zero, the round
+    /// is a plain decoding step.
+    ///
+    /// - Parameters:
+    ///   - target: The model that verifies the drafts.
+    ///   - usual: The iterator's own count, from its block size.
+    ///   - maximum: What the reply has left and the target's cache can take back.
+    func draftCount(target: any LanguageModel, usual: Int, maximum: Int) -> Int
+
     /// K-step drafting from a constant position.
     ///
     /// Returns the proposed tokens as a `[B, blockSize - 1]` MLXArray. The
@@ -129,6 +140,10 @@ extension MTPDrafterModel {
     public var requiresPromptPrefill: Bool { false }
     public var requiresGreedySampling: Bool { false }
     public var targetLayerIds: [Int]? { nil }
+
+    public func draftCount(target _: any LanguageModel, usual: Int, maximum _: Int) -> Int {
+        usual
+    }
 }
 
 /// A drafter that ``MTPDrafterTypeRegistry`` creates from `config.json`.
@@ -492,8 +507,9 @@ public let mtpEmitFlagKey = LMOutput.Key<Bool>("mtp.emitDrafterState")
 public let mtpTargetLayerIdsKey = LMOutput.Key<[Int]>("mtp.targetLayerIds")
 
 /// Requests a recurrent-cache checkpoint after this many verification input
-/// tokens. Hybrid Qwen models use `1` for MTP-1 so a rejected draft restores
-/// state after the always-committed bonus token without replaying the model.
+/// tokens, and after each later one that the target can take back. The iterator
+/// asks for `1`, so rejected drafts restore state after the always-committed
+/// bonus token or an accepted draft without replaying the model.
 public let mtpCacheCheckpointIndexKey =
     LMOutput.Key<Int>("mtp.cacheCheckpointIndex")
 

@@ -2082,7 +2082,8 @@ public class MambaCache: ArraysCache {
         var lengths: MLXArray?
     }
 
-    private var speculativeCheckpoint: SpeculativeCheckpoint?
+    /// Of the last verification pass, oldest first: one for each token it can take back.
+    private var speculativeCheckpoints: [SpeculativeCheckpoint] = []
 
     public init(leftPadding: [Int]? = nil) {
         super.init(size: 2, leftPadding: leftPadding)
@@ -2106,30 +2107,41 @@ public class MambaCache: ArraysCache {
     /// Save every slot at the last unconditionally committed token inside a
     /// speculative verification pass.
     package func saveSpeculativeCheckpoint(states: [MLXArray], advancedBy tokenCount: Int) {
-        speculativeCheckpoint = SpeculativeCheckpoint(
-            state: states,
-            offset: offset,
-            leftPadding: leftPadding.map { $0 - tokenCount },
-            lengths: lengths.map { $0 - tokenCount })
+        saveSpeculativeCheckpoints([states], advancedBy: tokenCount)
     }
 
-    package var hasSpeculativeCheckpoint: Bool {
-        speculativeCheckpoint != nil
+    /// Save every slot after the first `tokenCount` tokens of a speculative verification
+    /// pass and after each later one but the last. Replaces the previous pass's checkpoints.
+    package func saveSpeculativeCheckpoints(_ states: [[MLXArray]], advancedBy tokenCount: Int) {
+        speculativeCheckpoints = states.enumerated().map { index, state in
+            SpeculativeCheckpoint(
+                state: state,
+                offset: offset,
+                leftPadding: leftPadding.map { $0 - tokenCount - index },
+                lengths: lengths.map { $0 - tokenCount - index })
+        }
     }
 
+    package var hasSpeculativeCheckpoint: Bool { !speculativeCheckpoints.isEmpty }
+
+    /// How many tokens of the last verification pass can be taken back.
+    package var speculativeCheckpointCount: Int { speculativeCheckpoints.count }
+
+    /// Take back `tokenCount` tokens. The older checkpoints stay, for a further rewind.
     @discardableResult
-    package func restoreSpeculativeCheckpoint() -> Bool {
-        guard let checkpoint = speculativeCheckpoint else { return false }
+    package func restoreSpeculativeCheckpoint(rewinding tokenCount: Int = 1) -> Bool {
+        guard tokenCount > 0, tokenCount <= speculativeCheckpoints.count else { return false }
+        let checkpoint = speculativeCheckpoints[speculativeCheckpoints.count - tokenCount]
         cache = checkpoint.state
         offset = checkpoint.offset
         leftPadding = checkpoint.leftPadding
         lengths = checkpoint.lengths
-        speculativeCheckpoint = nil
+        speculativeCheckpoints.removeLast(tokenCount)
         return true
     }
 
     package func discardSpeculativeCheckpoint() {
-        speculativeCheckpoint = nil
+        speculativeCheckpoints = []
     }
 
     public override func copy() -> any KVCache {
@@ -3123,7 +3135,7 @@ private func canRewindConvolutionCache(_ cache: KVCache, positions: Int) -> Bool
 
 /// Rewind a speculative tail in a hybrid attention/recurrent cache.
 /// Attention entries trim normally; Mamba entries restore the checkpoint the
-/// model captured after the round's committed bonus token.
+/// model captured before the first token taken back.
 @discardableResult
 package func rewindSpeculativePromptCache(
     _ cache: [KVCache], numTokens: Int
@@ -3135,11 +3147,7 @@ package func rewindSpeculativePromptCache(
                 return entry.maxTrimCount >= numTokens
                     && canRewindConvolutionCache(entry, positions: numTokens)
             }
-            // A recurrent checkpoint records one atomic verify step. Models
-            // that support wider rollback use bounded trimmable recurrent
-            // caches (for example LFM's RewindableConvolutionCache).
-            return numTokens == 1
-                && (entry as? MambaCache)?.hasSpeculativeCheckpoint == true
+            return ((entry as? MambaCache)?.speculativeCheckpointCount ?? 0) >= numTokens
         })
     else { return 0 }
 
@@ -3149,7 +3157,9 @@ package func rewindSpeculativePromptCache(
                 preconditionFailure("Speculative cache validation and rewind diverged")
             }
         } else {
-            guard (entry as? MambaCache)?.restoreSpeculativeCheckpoint() == true else {
+            guard
+                (entry as? MambaCache)?.restoreSpeculativeCheckpoint(rewinding: numTokens) == true
+            else {
                 preconditionFailure("Missing recurrent speculative checkpoint")
             }
         }

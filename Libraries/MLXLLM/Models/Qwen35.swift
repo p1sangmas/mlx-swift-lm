@@ -353,17 +353,15 @@ final class Qwen35GatedDeltaNet: Module {
     ) -> MLXArray {
         let convState =
             cache?[0] ?? zeroStates(batch: inputs.dim(0), dtype: inputs.dtype).conv
-        let (out, newConvState, newRecState, checkpoint) = forward(
+        let (out, newConvState, newRecState, checkpoints) = forward(
             inputs, convState: convState, recState: cache?[1], mask: mask,
             lengths: cache?.currentLengths, checkpointAfter: checkpointAfter)
         if let cache {
             cache[0] = newConvState
             cache[1] = newRecState
-            if let checkpoint, let checkpointAfter {
-                cache.saveSpeculativeCheckpoint(
-                    convState: checkpoint.conv,
-                    recurrentState: checkpoint.recurrent,
-                    advancedBy: checkpointAfter)
+            if let checkpointAfter, !checkpoints.isEmpty {
+                cache.saveSpeculativeCheckpoints(
+                    checkpoints.map { [$0.conv, $0.recurrent] }, advancedBy: checkpointAfter)
             }
             cache.advance(inputs.dim(1))
         }
@@ -394,7 +392,7 @@ final class Qwen35GatedDeltaNet: Module {
         output: MLXArray,
         convState: MLXArray,
         recurrentState: MLXArray,
-        checkpoint: (conv: MLXArray, recurrent: MLXArray)?
+        checkpoints: [(conv: MLXArray, recurrent: MLXArray)]
     ) {
         let B = x.dim(0)
         let S = x.dim(1)
@@ -433,45 +431,37 @@ final class Qwen35GatedDeltaNet: Module {
 
         let out: MLXArray
         let newRecState: MLXArray
-        let checkpoint: (conv: MLXArray, recurrent: MLXArray)?
+        var checkpoints: [(conv: MLXArray, recurrent: MLXArray)] = []
         if let split = checkpointAfter, split > 0, split < S {
-            let prefixMask = mask.map { $0[0..., ..<split] }
-            let suffixMask = mask.map { $0[0..., split...] }
-            let (prefixOut, prefixState) = gatedDeltaUpdate(
-                q: qNormed[0..., ..<split, 0..., 0...],
-                k: kNormed[0..., ..<split, 0..., 0...],
-                v: v[0..., ..<split, 0..., 0...],
-                a: a[0..., ..<split, 0...],
-                b: b[0..., ..<split, 0...],
-                aLog: aLog,
-                dtBias: dtBias,
-                state: recState,
-                mask: prefixMask,
-                useKernel: !training)
-            let (suffixOut, suffixState) = gatedDeltaUpdate(
-                q: qNormed[0..., split..., 0..., 0...],
-                k: kNormed[0..., split..., 0..., 0...],
-                v: v[0..., split..., 0..., 0...],
-                a: a[0..., split..., 0...],
-                b: b[0..., split..., 0...],
-                aLog: aLog,
-                dtBias: dtBias,
-                state: prefixState,
-                mask: suffixMask,
-                useKernel: !training)
-            out = concatenated([prefixOut, suffixOut], axis: 1)
-            newRecState = suffixState
-
-            let checkpointConv: MLXArray
-            if convKernelSize > 1 {
-                let convInput = concatenated([convState, qkv], axis: 1)
-                checkpointConv = contiguous(
-                    convInput[
-                        0..., split ..< (split + convKernelSize - 1), 0...])
-            } else {
-                checkpointConv = MLXArray.zeros([B, 0, convDim], dtype: qkv.dtype)
+            // Column by column after the first `split`, to keep the state that each
+            // rejected suffix rewinds to.
+            let convInput = concatenated([convState, qkv], axis: 1)
+            var outs: [MLXArray] = []
+            var state = recState
+            var start = 0
+            for end in split ... S {
+                let columns = start ..< end
+                let (columnsOut, columnsState) = gatedDeltaUpdate(
+                    q: qNormed[0..., columns, 0..., 0...],
+                    k: kNormed[0..., columns, 0..., 0...],
+                    v: v[0..., columns, 0..., 0...],
+                    a: a[0..., columns, 0...],
+                    b: b[0..., columns, 0...],
+                    aLog: aLog,
+                    dtBias: dtBias,
+                    state: state,
+                    mask: mask.map { $0[0..., columns] },
+                    useKernel: !training)
+                outs.append(columnsOut)
+                state = columnsState
+                if end < S {
+                    let conv = contiguous(convInput[0..., end ..< (end + convKernelSize - 1), 0...])
+                    checkpoints.append((conv, columnsState))
+                }
+                start = end
             }
-            checkpoint = (checkpointConv, prefixState)
+            out = concatenated(outs, axis: 1)
+            newRecState = state!
         } else {
             (out, newRecState) = gatedDeltaUpdate(
                 q: qNormed,
@@ -484,11 +474,10 @@ final class Qwen35GatedDeltaNet: Module {
                 state: recState,
                 mask: mask,
                 useKernel: !training)
-            checkpoint = nil
         }
 
         let gated = norm(out, gate: z)
-        return (outProj(gated.reshaped(B, S, -1)), newConvState, newRecState, checkpoint)
+        return (outProj(gated.reshaped(B, S, -1)), newConvState, newRecState, checkpoints)
     }
 
     /// The S == 1 depthwise conv as elementwise multiply-adds, so `compile`
@@ -883,17 +872,18 @@ final class Qwen35DecoderLayer: Module {
     }
 
     /// `linearLayerBody` for an MTP verification step, also returning the
-    /// recurrent checkpoint after `checkpointAfter` (0 < it < T) columns. Same
-    /// ops as the general layer path, with state passed explicitly.
+    /// recurrent checkpoints after `checkpointAfter` (0 < it < T) columns and
+    /// each later one but the last. Same ops as the general layer path, with
+    /// state passed explicitly.
     func linearLayerVerifyBody(
         x: MLXArray, convState: MLXArray, recState: MLXArray, checkpointAfter: Int
-    ) -> (MLXArray, MLXArray, MLXArray, (conv: MLXArray, recurrent: MLXArray)) {
-        let (r, newConvState, newRecState, checkpoint) = linearAttn!.forward(
+    ) -> (MLXArray, MLXArray, MLXArray, [(conv: MLXArray, recurrent: MLXArray)]) {
+        let (r, newConvState, newRecState, checkpoints) = linearAttn!.forward(
             inputLayerNorm(x), convState: convState, recState: recState, mask: nil,
             checkpointAfter: checkpointAfter)
         let h = x + r
         return (
-            h + mlpForward(postAttentionLayerNorm(h)), newConvState, newRecState, checkpoint!
+            h + mlpForward(postAttentionLayerNorm(h)), newConvState, newRecState, checkpoints
         )
     }
 
@@ -1249,8 +1239,8 @@ public class Qwen35TextModelInner: Module {
     var compiledVerifySegmentCount: Int { verifySegments.compiledCount }
 
     /// `segmentBody` for a `[B, T]` verification step. Each GDN layer emits
-    /// `[newConvState, newRecState, checkpointConv, checkpointRec]`, the
-    /// checkpoint being the state after the first `checkpointAfter` columns.
+    /// `[newConvState, newRecState]`, then `[checkpointConv, checkpointRec]` for the
+    /// state after each of the columns `checkpointAfter ..< T`.
     private func verifySegmentBody(
         at index: Int, checkpointAfter: Int, _ args: [MLXArray]
     ) -> [MLXArray] {
@@ -1265,12 +1255,13 @@ public class Qwen35TextModelInner: Module {
         var states: [MLXArray] = []
         for (i, layerIndex) in segment.linearLayers.enumerated() {
             let slot = segment.stateInputOffset + 2 * i
-            let (out, newConvState, newRecState, checkpoint) = layers[layerIndex]
+            let (out, newConvState, newRecState, checkpoints) = layers[layerIndex]
                 .linearLayerVerifyBody(
                     x: hiddenStates, convState: args[slot], recState: args[slot + 1],
                     checkpointAfter: checkpointAfter)
             hiddenStates = out
-            states += [newConvState, newRecState, checkpoint.conv, checkpoint.recurrent]
+            states +=
+                [newConvState, newRecState] + checkpoints.flatMap { [$0.conv, $0.recurrent] }
         }
 
         if let pre = segment.attentionPreLayer {
@@ -1335,6 +1326,7 @@ public class Qwen35TextModelInner: Module {
 
         var carry = inputs
         var pendingAttention: [MLXArray] = []
+        let stateOutputs = 2 + 2 * (width - split)  // per GDN layer
 
         for (segmentIndex, segment) in decodeSegments.enumerated() {
             var args: [MLXArray] = [carry] + pendingAttention
@@ -1349,21 +1341,21 @@ public class Qwen35TextModelInner: Module {
             carry = outputs[0]
             for (i, layerIndex) in segment.linearLayers.enumerated() {
                 let mambaCache = mambaCaches[layerIndex]!
-                let base = 1 + 4 * i
+                let base = 1 + stateOutputs * i
                 mambaCache[0] = outputs[base]
                 mambaCache[1] = outputs[base + 1]
-                mambaCache.saveSpeculativeCheckpoint(
-                    convState: outputs[base + 2],
-                    recurrentState: outputs[base + 3],
-                    advancedBy: split)
+                mambaCache.saveSpeculativeCheckpoints(
+                    stride(from: base + 2, to: base + stateOutputs, by: 2).map {
+                        [outputs[$0], outputs[$0 + 1]]
+                    }, advancedBy: split)
                 mambaCache.advance(width)
             }
 
             pendingAttention = []
             if let pre = segment.attentionPreLayer {
-                // Four outputs per GDN layer here, not the decode schedule's
-                // two, so `attentionOutputOffset` does not apply.
-                let head = 1 + 4 * segment.linearLayers.count
+                // More outputs per GDN layer than the decode schedule's two,
+                // so `attentionOutputOffset` does not apply.
+                let head = 1 + stateOutputs * segment.linearLayers.count
                 let attention = layers[pre].attentionCacheStep(
                     queries: outputs[head], keys: outputs[head + 2],
                     values: outputs[head + 3], cache: cache[pre]!, mask: faMask)
@@ -1581,7 +1573,7 @@ extension Qwen35TextModel: ModelComponentsProviding {
 }
 
 extension Qwen35TextModel: SpeculativeCacheRewindModel {
-    public var maximumNativeTargetCacheRewind: Int { 1 }
+    public var maximumNativeTargetCacheRewind: Int { Qwen35TextModelInner.maxCompiledVerifyWidth }
 }
 
 // MARK: - Top-level Model
@@ -1663,7 +1655,7 @@ extension Qwen35Model: ModelComponentsProviding {
 }
 
 extension Qwen35Model: SpeculativeCacheRewindModel {
-    public var maximumNativeTargetCacheRewind: Int { 1 }
+    public var maximumNativeTargetCacheRewind: Int { Qwen35TextModelInner.maxCompiledVerifyWidth }
 }
 
 // MARK: - Chat conventions
