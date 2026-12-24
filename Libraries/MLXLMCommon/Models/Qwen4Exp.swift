@@ -1441,14 +1441,14 @@ private final class Qwen4ExpRouterProjection {
 }
 
 /// `arange(count)` as uint32, made once per count: in a decode step it would be a kernel.
-private func qwen4ExpRouteIndices(_ count: Int) -> MLXArray {
-    routeIndicesLock.withLock {
-        if let indices = routeIndices[count] { return indices }
-        let indices = MLXArray.arange(0, count, dtype: .uint32)
-        eval(indices)
-        routeIndices[count] = indices
-        return indices
-    }
+func qwen4ExpRouteIndices(_ count: Int) -> MLXArray {
+    if let indices = routeIndicesLock.withLock({ routeIndices[count] }) { return indices }
+    // Made outside the lock: `eval` waits for MLX's eval lock, and the trace that holds that one
+    // may be waiting for this one. Two threads may both make them, which is harmless.
+    let indices = MLXArray.arange(0, count, dtype: .uint32)
+    eval(indices)
+    routeIndicesLock.withLock { routeIndices[count] = indices }
+    return indices
 }
 
 private let routeIndicesLock = NSLock()

@@ -1490,6 +1490,30 @@ final class Qwen4MoETests: XCTestCase {
         XCTAssertEqual(traces.map(\.invalidationCount), [2, 2])
     }
 
+    /// A running trace holds MLX's eval lock. A thread that makes route indices meanwhile waits
+    /// for that lock, and must not hold the one the trace needs to look up its own.
+    func testRouteIndicesNeverHoldUpATrace() {
+        // Counts no other test makes.
+        let (ready, new) = (10_007, 10_009)
+        let indices = qwen4ExpRouteIndices(ready)
+        let maker = DispatchGroup()
+        let reader = DispatchGroup()
+        let trace = compile { (x: MLXArray) in
+            DispatchQueue.global().async(group: maker) { _ = qwen4ExpRouteIndices(new) }
+            Thread.sleep(forTimeInterval: 0.2)  // Until it waits for the eval lock.
+            // On its own thread, so that a failure ends the trace and frees both locks.
+            DispatchQueue.global().async(group: reader) { _ = qwen4ExpRouteIndices(ready) }
+            XCTAssertEqual(
+                reader.wait(timeout: .now() + 5), .success, "the lookup waits for the trace")
+            return x
+        }
+        eval(trace(MLXArray(1)))
+        maker.wait()
+        reader.wait()
+        XCTAssertTrue(qwen4ExpRouteIndices(ready) === indices, "made once per count")
+        XCTAssertEqual(qwen4ExpRouteIndices(new).asArray(UInt32.self), Array(0 ..< UInt32(new)))
+    }
+
     /// The fused sparse attention kernel against softmax attention over the same rows.
     func testSparseAttentionKernelMatchesGatheredAttention() throws {
         let (heads, kvHeads, length, rows, dimensions, picks) = (16, 2, 5, 300, 256, 70)
